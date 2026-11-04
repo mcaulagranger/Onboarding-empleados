@@ -86,7 +86,7 @@ Deno.serve(async (req) => {
     const quienLlama = userData.user.id;
     console.log("llama:", userData.user.email, quienLlama);
 
-    // ── 3. ¿Es de RRHH? ──────────────────────────────
+    // ── 3. ¿Es de RRHH? (admin o rrhh, los dos pueden dar de alta) ──
     const { data: perfil, error: perfilError } = await admin
       .from("profiles")
       .select("role")
@@ -102,7 +102,7 @@ Deno.serve(async (req) => {
 
     console.log("rol:", perfil?.role);
 
-    if (perfil?.role !== "admin") {
+    if (perfil?.role !== "admin" && perfil?.role !== "rrhh") {
       return json({
         error: "Solo Recursos Humanos puede crear empleados",
       }, 403);
@@ -112,26 +112,58 @@ Deno.serve(async (req) => {
     const body = await req.json();
     const { full_name, email, password } = body;
 
-    if (!full_name?.trim() || !email?.trim() || !password) {
+    // Por defecto se ENVÍA INVITACIÓN por email (el flujo nuevo): el
+    // empleado recibe el mail de Supabase y define su propia clave. Si
+    // igual llega una contraseña y `invitar` no es true, se mantiene el
+    // flujo viejo (crear con clave temporal) para no romper nada.
+    const hayPassword = typeof password === "string" && password.length > 0;
+    const quiereInvitar = body.invitar === true || !hayPassword;
+
+    if (!full_name?.trim() || !email?.trim()) {
       return json({
-        error: "Nombre, correo y contraseña son obligatorios",
+        error: "Nombre y correo son obligatorios",
       }, 400);
     }
 
-    if (password.length < 6) {
+    if (!quiereInvitar && password.length < 6) {
       return json({
         error: "La contraseña debe tener al menos 6 caracteres",
       }, 400);
     }
 
+    // A dónde vuelve el empleado al tocar el link del mail para definir
+    // su clave. Se arma con el origin del que llama (sirve igual en
+    // localhost y en producción); si no llega, se usa SITE_URL.
+    const origin = req.headers.get("origin") ?? Deno.env.get("SITE_URL") ?? "";
+    const redirectTo = origin ? `${origin}/establecer-clave` : undefined;
+
     // ── 5. Crear la cuenta ───────────────────────────
-    const { data: creado, error: createError } = await admin.auth.admin
-      .createUser({
+    let creado;
+    let createError;
+
+    if (quiereInvitar) {
+      // Manda el mail de invitación con el template por defecto de
+      // Supabase (Authentication → Email Templates → "Invite user").
+      const r = await admin.auth.admin.inviteUserByEmail(
+        email.trim().toLowerCase(),
+        {
+          data: { full_name: full_name.trim(), role: "employee" },
+          redirectTo,
+        },
+      );
+      creado = r.data;
+      createError = r.error;
+      console.log("invitación enviada a:", email, "redirectTo:", redirectTo);
+    } else {
+      const r = await admin.auth.admin.createUser({
         email: email.trim().toLowerCase(),
         password,
         email_confirm: true, // entra directo, sin verificar mail
         user_metadata: { full_name: full_name.trim(), role: "employee" },
       });
+      creado = r.data;
+      createError = r.error;
+    }
 
     if (createError) {
       // deno-lint-ignore no-explicit-any
@@ -163,6 +195,16 @@ Deno.serve(async (req) => {
       }, 400);
     }
 
+    // Guarda explícita: si no hubo error pero por lo que sea Supabase no
+    // devolvió el usuario, cortamos acá con un mensaje claro en vez de
+    // reventar más abajo con un null.
+    if (!creado?.user) {
+      console.error("creado.user vino vacío sin createError");
+      return json({
+        error: "Supabase no devolvió el usuario creado (respuesta inesperada)",
+      }, 500);
+    }
+
     const nuevoId = creado.user.id;
     console.log("creado:", nuevoId);
 
@@ -180,6 +222,11 @@ Deno.serve(async (req) => {
         start_date: body.start_date || null,
         dni: body.dni?.trim() || null,
         phone: body.phone?.trim() || null,
+        // Con contraseña temporal, el admin ya la definió: no hace
+        // falta forzar el paso de /establecer-clave. Con invitación,
+        // arranca en false (el default de la columna) y se marca true
+        // recién cuando el empleado efectivamente elige su clave ahí.
+        password_set: !quiereInvitar,
       }, { onConflict: "id" });
 
     if (updateError) {
@@ -191,7 +238,11 @@ Deno.serve(async (req) => {
       }, 200);
     }
 
-    return json({ id: nuevoId, email: creado.user.email }, 200);
+    return json({
+      id: nuevoId,
+      email: creado.user.email,
+      invitado: quiereInvitar,
+    }, 200);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error("excepción:", msg);

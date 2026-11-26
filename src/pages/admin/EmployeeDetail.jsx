@@ -38,6 +38,7 @@ export default function EmployeeDetail() {
   const [assigning, setAssigning] = useState(false)
   const [notify, setNotify] = useState(true)
   const [remindingId, setRemindingId] = useState(null)
+  const [reenviando, setReenviando] = useState(false)
 
   async function loadData() {
     const [empRes, docsRes, tplRes, datosRes, subidosRes] = await Promise.all([
@@ -116,6 +117,28 @@ export default function EmployeeDetail() {
       toast.error(err.message ?? 'Error al asignar documentos')
     } finally {
       setAssigning(false)
+    }
+  }
+
+  // Reenvía el mail para que el empleado defina su contraseña (cuando el
+  // link de la invitación venció o se perdió). Solo se ofrece mientras
+  // profiles.password_set siga en false.
+  async function handleReenviarInvitacion() {
+    setReenviando(true)
+    try {
+      const { data, error } = await supabase.functions.invoke('reenviar-invitacion', {
+        body: { employee_id: id },
+      })
+      if (error) {
+        const detalle = await extraerError(error, 'No se pudo reenviar la invitación')
+        throw new Error(detalle)
+      }
+      if (data?.error) throw new Error(data.error)
+      toast.success(`Le reenviamos el mail a ${data?.email ?? employee.email}`)
+    } catch (err) {
+      toast.error(err.message ?? 'No se pudo reenviar la invitación')
+    } finally {
+      setReenviando(false)
     }
   }
 
@@ -279,6 +302,26 @@ export default function EmployeeDetail() {
                 </div>
               )}
             </div>
+
+            {employee.role === 'employee' && employee.password_set === false && employee.is_active !== false && (
+              <div className="mt-4 pt-4 border-t border-slate-200">
+                <p className="text-xs text-slate-500 mb-2">
+                  Todavía no definió su contraseña. Si el link del mail le venció, podés mandarle uno nuevo.
+                </p>
+                <button
+                  onClick={handleReenviarInvitacion}
+                  disabled={reenviando}
+                  className="btn-secondary text-sm py-1.5 w-full justify-center"
+                >
+                  {reenviando ? (
+                    <span className="w-4 h-4 border-2 border-brand-500 border-t-transparent rounded-full animate-spin" />
+                  ) : (
+                    <Send className="w-4 h-4" />
+                  )}
+                  Reenviar invitación
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Progreso */}
